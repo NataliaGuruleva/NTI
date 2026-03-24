@@ -1,0 +1,35 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# jupyter
+.ipynb_checkpoints/
+
+# local envs
+.venv/
+venv/
+env/
+
+# indexes / generated data
+storage/index/
+storage/index_beginner/
+storage/index_advanced/
+storage/index_expert/
+storage/**/*.faiss
+storage/**/*.pkl
+storage/**/*.jsonl
+storage/**/stats.json
+
+# uploaded/raw datasets
+data/
+
+# os/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

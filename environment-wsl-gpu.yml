@@ -1,0 +1,29 @@
+name: nti-wsl
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - faiss-gpu=1.14.1
+  - pip:
+      - --index-url https://download.pytorch.org/whl/cu118
+      - torch
+      - torchvision
+      - torchaudio
+      - streamlit>=1.36
+      - python-dotenv>=1.0.1
+      - pydantic>=2.7
+      - pandas>=2.2
+      - langchain>=0.3.7
+      - langgraph>=0.2.34
+      - langchain-community>=0.3.7
+      - langchain-openai>=0.2.6
+      - langchain-anthropic>=0.2.4
+      - rank-bm25>=0.2.2
+      - PyMuPDF>=1.24.10
+      - pymupdf4llm>=0.0.17
+      - openai>=1.54.0
+      - anthropic>=0.39.0
+      - sentence-transformers>=3.0.1
