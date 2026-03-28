@@ -33,6 +33,9 @@ def init_state() -> None:
         if key not in st.session_state:
             st.session_state[key] = value
 
+@st.cache_resource
+def get_rag(index_dir: str) -> HybridRAG:
+    return HybridRAG(index_dir=index_dir)
 
 def build_index_ui(data_root: str, index_dir: str) -> None:
     if st.button("Построить / обновить индекс", type="primary", use_container_width=True):
@@ -64,7 +67,7 @@ def generate_questions_ui(index_dir: str, topic: str, difficulty: str, num_quest
             st.error('Сначала постройте индекс.')
             return
         with st.spinner("Агенты читают контекст, пишут задание и валидируют его..."):
-            rag = HybridRAG(index_dir=index_dir)
+            rag = get_rag(index_dir)
             generator = MultiAgentExamGenerator(rag)
             items = generator.generate_many(topic=topic, difficulty=difficulty, num_questions=num_questions)
             st.session_state.generated_items = items
@@ -125,7 +128,7 @@ def retrieval_preview_ui(index_dir: str, query: str, difficulty: str) -> None:
     if not stats_path.exists():
         return
     with st.expander("Предпросмотр retrieval"):
-        rag = HybridRAG(index_dir=index_dir)
+        rag = get_rag(index_dir)
         docs = rag.retrieve(query=query, difficulty=difficulty, k=5)
         for i, doc in enumerate(docs, start=1):
             meta = doc.metadata

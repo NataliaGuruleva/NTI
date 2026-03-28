@@ -242,25 +242,34 @@ class HybridRAG:
     def format_context(docs: Iterable[Document]) -> tuple[str, list[dict]]:
         snippets: list[str] = []
         sources: list[dict] = []
+
         for idx, doc in enumerate(docs, start=1):
             source_id = f"S{idx}"
             meta = doc.metadata
+
+            source_title = meta.get("source") or meta.get("source_path") or f"Источник {idx}"
+            page = meta.get("page")
+            difficulty = meta.get("difficulty_ru")
+
             snippets.append(
-                f"[{source_id}] Источник: {meta.get('source_path')} | стр. {meta.get('page')} | "
-                f"уровень: {meta.get('difficulty_ru')}\n{meta.get('raw_text', doc.page_content)}"
+                f"[{source_id}] {source_title} | стр. {page} | уровень: {difficulty}\n"
+                f"{meta.get('raw_text', doc.page_content)}"
             )
+
             sources.append(
                 {
                     "source_id": source_id,
-                    "source": meta.get("source"),
+                    "source": source_title,
                     "source_path": meta.get("source_path"),
-                    "page": meta.get("page"),
-                    "difficulty": meta.get("difficulty_ru"),
+                    "page": page,
+                    "difficulty": difficulty,
                     "topic_label": meta.get("topic_label"),
                     "chunk_id": meta.get("chunk_id"),
                     "score": meta.get("hybrid_score"),
+                    "display_name": f"{source_title}, стр. {page}",
                 }
             )
+
         return "\n\n".join(snippets), sources
 
     def grounded_answer(self, query: str, difficulty: Optional[str] = None, k: int = 6) -> dict:
