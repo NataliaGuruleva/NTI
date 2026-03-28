@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -54,11 +54,31 @@ class SourceRecord:
 
 
 @dataclass
+class PdfIngestionReport:
+    source_path: str
+    difficulty_ru: str
+    difficulty_code: str
+    topic_label: str
+    total_pages: int
+    kept_pages: int
+    dropped_short_pages: int
+    low_quality_pages: int
+    chunks: int = 0
+    avg_chunk_len: float = 0.0
+
+
+@dataclass
 class IngestionStats:
     pdf_files: int
     page_docs: int
     chunks: int
     index_dir: str
+    pdf_per_difficulty: dict[str, int]
+    pages_per_difficulty: dict[str, int]
+    chunks_per_difficulty: dict[str, int]
+    pages_per_topic: dict[str, int]
+    low_quality_pages: int
+    dropped_short_pages: int
 
 
 def detect_embedding_device() -> str:
@@ -84,7 +104,7 @@ class EmbeddingFactory:
         if provider == "huggingface":
             if HuggingFaceEmbeddings is None:
                 raise ImportError(
-                    "Для EMBEDDING_PROVIDER=huggingface нужен langchain-community с HuggingFaceEmbeddings."
+                    "Для EMBEDDING_PROVIDER=huggingface нужен langchain_huggingface."
                 )
 
             model_name = os.getenv(
@@ -98,7 +118,7 @@ class EmbeddingFactory:
                 model_kwargs={"device": device},
                 encode_kwargs={
                     "normalize_embeddings": True,
-                    "batch_size": int(os.getenv("EMBEDDING_BATCH_SIZE", "64")),
+                    "batch_size": batch_size,
                 },
                 show_progress=False,
             )
@@ -117,12 +137,18 @@ class NTIIngestor:
         index_dir: str | Path,
         chunk_size: int = 1200,
         chunk_overlap: int = 200,
+        min_page_chars: int = 200,
+        min_chunk_chars: int = 200,
     ) -> None:
         self.data_root = Path(data_root)
         self.index_dir = Path(index_dir)
         self.index_dir.mkdir(parents=True, exist_ok=True)
+
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        self.min_page_chars = min_page_chars
+        self.min_chunk_chars = min_chunk_chars
+
         self.splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -159,42 +185,102 @@ class NTIIngestor:
     def build(self) -> IngestionStats:
         sources = self.discover_sources()
         page_docs: list[Document] = []
+        pdf_reports: list[PdfIngestionReport] = []
 
         for source in sources:
-            page_docs.extend(self._ingest_single_pdf(source))
+            docs, report = self._ingest_single_pdf(source)
+            page_docs.extend(docs)
+            pdf_reports.append(report)
 
         chunk_docs = self._chunk_documents(page_docs)
-        self._save_documents(chunk_docs)
+
+        chunk_lengths_by_source: dict[str, list[int]] = {}
+        chunk_count_by_source: dict[str, int] = {}
+
+        for doc in chunk_docs:
+            source_path = doc.metadata.get("source_path", "unknown")
+            chunk_count_by_source[source_path] = chunk_count_by_source.get(source_path, 0) + 1
+            chunk_lengths_by_source.setdefault(source_path, []).append(len(doc.page_content))
+
+        for report in pdf_reports:
+            report.chunks = chunk_count_by_source.get(report.source_path, 0)
+            lengths = chunk_lengths_by_source.get(report.source_path, [])
+            report.avg_chunk_len = round(sum(lengths) / len(lengths), 2) if lengths else 0.0
+
+        self._save_documents(page_docs, "page_docs.jsonl")
+        self._save_documents(chunk_docs, "chunk_docs.jsonl")
+        self._save_documents(chunk_docs, "documents.jsonl")  # backward compatibility
         self._save_sources(sources)
+        self._save_pdf_reports(pdf_reports)
         self._build_faiss(chunk_docs)
+
+        pdf_per_difficulty: dict[str, int] = {}
+        pages_per_difficulty: dict[str, int] = {}
+        chunks_per_difficulty: dict[str, int] = {}
+        pages_per_topic: dict[str, int] = {}
+
+        for src in sources:
+            pdf_per_difficulty[src.difficulty_ru] = pdf_per_difficulty.get(src.difficulty_ru, 0) + 1
+
+        for doc in page_docs:
+            diff = doc.metadata.get("difficulty_ru", "Не указан")
+            topic = doc.metadata.get("topic_label", "Не указан")
+            pages_per_difficulty[diff] = pages_per_difficulty.get(diff, 0) + 1
+            pages_per_topic[topic] = pages_per_topic.get(topic, 0) + 1
+
+        for doc in chunk_docs:
+            diff = doc.metadata.get("difficulty_ru", "Не указан")
+            chunks_per_difficulty[diff] = chunks_per_difficulty.get(diff, 0) + 1
 
         stats = IngestionStats(
             pdf_files=len(sources),
             page_docs=len(page_docs),
             chunks=len(chunk_docs),
             index_dir=str(self.index_dir),
+            pdf_per_difficulty=pdf_per_difficulty,
+            pages_per_difficulty=pages_per_difficulty,
+            chunks_per_difficulty=chunks_per_difficulty,
+            pages_per_topic=pages_per_topic,
+            low_quality_pages=sum(r.low_quality_pages for r in pdf_reports),
+            dropped_short_pages=sum(r.dropped_short_pages for r in pdf_reports),
         )
+
         with open(self.index_dir / "stats.json", "w", encoding="utf-8") as f:
             json.dump(asdict(stats), f, ensure_ascii=False, indent=2)
+
         return stats
 
-    def _ingest_single_pdf(self, source: SourceRecord) -> list[Document]:
+    def _ingest_single_pdf(self, source: SourceRecord) -> tuple[list[Document], PdfIngestionReport]:
         pdf_path = Path(source.pdf_path)
         pages = self._extract_pages_markdown(pdf_path)
         docs: list[Document] = []
 
+        topic_label = " > ".join(source.topic_path) if source.topic_path else source.level_root
+
+        total_pages = len(pages)
+        kept_pages = 0
+        dropped_short_pages = 0
+        low_quality_pages = 0
+
         for page_number, page_text in pages:
             cleaned_text = self._clean_page_text(page_text)
-            if len(cleaned_text.strip()) < 80:
+            quality = self._page_quality_flags(page_text, cleaned_text)
+
+            if len(cleaned_text.strip()) < self.min_page_chars:
+                dropped_short_pages += 1
                 continue
 
-            topic_label = " > ".join(source.topic_path) if source.topic_path else source.level_root
+            kept_pages += 1
+            if quality["is_low_quality_page"]:
+                low_quality_pages += 1
+
             enriched_text = (
                 f"Уровень сложности: {source.difficulty_ru}. "
                 f"Тематический путь: {topic_label}. "
                 f"Источник: {Path(source.relative_path).name}.\n\n"
                 f"{cleaned_text}"
             )
+
             metadata = {
                 "source": Path(source.relative_path).name,
                 "source_path": source.relative_path,
@@ -208,9 +294,28 @@ class NTIIngestor:
                 "file_hash": source.file_hash,
                 "raw_text": cleaned_text,
                 "record_type": "page",
+                "text_len": quality["text_len"],
+                "line_count": quality["line_count"],
+                "short_ratio": quality["short_ratio"],
+                "bullet_ratio": quality["bullet_ratio"],
+                "unique_ratio": quality["unique_ratio"],
+                "is_low_quality_page": quality["is_low_quality_page"],
+                "low_quality_reasons": quality["low_quality_reasons"],
             }
             docs.append(Document(page_content=enriched_text, metadata=metadata))
-        return docs
+
+        report = PdfIngestionReport(
+            source_path=source.relative_path,
+            difficulty_ru=source.difficulty_ru,
+            difficulty_code=source.difficulty_code,
+            topic_label=topic_label,
+            total_pages=total_pages,
+            kept_pages=kept_pages,
+            dropped_short_pages=dropped_short_pages,
+            low_quality_pages=low_quality_pages,
+        )
+
+        return docs, report
 
     def _extract_pages_markdown(self, pdf_path: Path) -> list[tuple[int, str]]:
         try:
@@ -243,10 +348,12 @@ class NTIIngestor:
         pages: list[tuple[int, str]] = []
         if not isinstance(page_chunks, list):
             return pages
+
         for idx, item in enumerate(page_chunks, start=1):
             if isinstance(item, str):
                 pages.append((idx, item))
                 continue
+
             if isinstance(item, dict):
                 text = (
                     item.get("text")
@@ -257,12 +364,14 @@ class NTIIngestor:
                 )
                 page_number = item.get("page") or item.get("page_number") or idx
                 pages.append((int(page_number), text))
+
         return pages
 
     def _clean_page_text(self, text: str) -> str:
         text = text.replace("\u00ad", "")
         text = re.sub(r"(?<=\w)-\n(?=\w)", "", text)
         text = text.replace("\r", "\n")
+
         lines = [line.strip() for line in text.splitlines()]
         lines = [line for line in lines if line]
         lines = [line for line in lines if not self._is_header_or_footer(line)]
@@ -280,6 +389,45 @@ class NTIIngestor:
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip()
 
+    def _page_quality_flags(self, raw_text: str, cleaned_text: str) -> dict:
+        raw_lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        cleaned_lines = [line.strip() for line in cleaned_text.splitlines() if line.strip()]
+
+        text_len = len(cleaned_text.strip())
+        short_lines = sum(1 for line in cleaned_lines if len(line) < 40)
+        bullet_lines = sum(1 for line in cleaned_lines if line.startswith("- "))
+        unique_lines = len(set(cleaned_lines)) if cleaned_lines else 0
+
+        line_count = max(1, len(cleaned_lines))
+        short_ratio = short_lines / line_count
+        bullet_ratio = bullet_lines / line_count
+        unique_ratio = unique_lines / line_count
+
+        reasons: list[str] = []
+
+        if text_len < 120:
+            reasons.append("too_little_text")
+        if bullet_ratio > 0.7:
+            reasons.append("mostly_bullets")
+        if short_ratio > 0.8:
+            reasons.append("mostly_short_lines")
+        if unique_ratio < 0.6 and line_count >= 5:
+            reasons.append("many_repeated_lines")
+
+        # дополнительная эвристика для страниц-заставок
+        if len(raw_lines) <= 2 and text_len < 300:
+            reasons.append("title_like_page")
+
+        return {
+            "text_len": text_len,
+            "line_count": line_count,
+            "short_ratio": round(short_ratio, 3),
+            "bullet_ratio": round(bullet_ratio, 3),
+            "unique_ratio": round(unique_ratio, 3),
+            "is_low_quality_page": len(reasons) > 0,
+            "low_quality_reasons": reasons,
+        }
+
     @staticmethod
     def _looks_like_slide_bullet(line: str) -> bool:
         return bool(re.match(r"^[-•·▪◦]\s*", line)) or (len(line) < 90 and line.endswith(":"))
@@ -291,18 +439,35 @@ class NTIIngestor:
 
     def _chunk_documents(self, page_docs: list[Document]) -> list[Document]:
         chunk_docs = self.splitter.split_documents(page_docs)
-        for idx, doc in enumerate(chunk_docs):
+
+        filtered_chunks: list[Document] = []
+        seen_keys: set[str] = set()
+
+        for doc in chunk_docs:
+            text = doc.page_content.strip()
+            if len(text) < self.min_chunk_chars:
+                continue
+
+            dedup_key = hashlib.sha1(text[:800].encode("utf-8", errors="ignore")).hexdigest()
+            if dedup_key in seen_keys:
+                continue
+
+            seen_keys.add(dedup_key)
+            filtered_chunks.append(doc)
+
+        for idx, doc in enumerate(filtered_chunks):
             doc.metadata["chunk_id"] = f"chunk-{idx:06d}"
             doc.metadata["record_type"] = "chunk"
-        return chunk_docs
+
+        return filtered_chunks
 
     def _build_faiss(self, documents: list[Document]) -> None:
         embeddings = EmbeddingFactory.create()
         vectorstore = FAISS.from_documents(documents, embeddings)
         vectorstore.save_local(str(self.index_dir / "faiss_index"))
 
-    def _save_documents(self, documents: Iterable[Document]) -> None:
-        docs_path = self.index_dir / "documents.jsonl"
+    def _save_documents(self, documents: Iterable[Document], filename: str) -> None:
+        docs_path = self.index_dir / filename
         with open(docs_path, "w", encoding="utf-8") as f:
             for doc in documents:
                 row = {
@@ -314,6 +479,10 @@ class NTIIngestor:
     def _save_sources(self, sources: list[SourceRecord]) -> None:
         with open(self.index_dir / "sources.json", "w", encoding="utf-8") as f:
             json.dump([asdict(src) for src in sources], f, ensure_ascii=False, indent=2)
+
+    def _save_pdf_reports(self, reports: list[PdfIngestionReport]) -> None:
+        with open(self.index_dir / "pdf_reports.json", "w", encoding="utf-8") as f:
+            json.dump([asdict(r) for r in reports], f, ensure_ascii=False, indent=2)
 
     @staticmethod
     def _sha1_file(path: Path) -> str:
@@ -335,6 +504,7 @@ def load_index_documents(index_dir: str | Path) -> list[Document]:
         for line in f:
             row = json.loads(line)
             docs.append(Document(page_content=row["page_content"], metadata=row["metadata"]))
+
     return docs
 
 
@@ -344,6 +514,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index-dir", default="./storage/index", help="Куда сохранить индекс")
     parser.add_argument("--chunk-size", type=int, default=1200)
     parser.add_argument("--chunk-overlap", type=int, default=200)
+    parser.add_argument("--min-page-chars", type=int, default=200)
+    parser.add_argument("--min-chunk-chars", type=int, default=200)
     return parser.parse_args()
 
 
@@ -354,6 +526,8 @@ if __name__ == "__main__":
         index_dir=args.index_dir,
         chunk_size=args.chunk_size,
         chunk_overlap=args.chunk_overlap,
+        min_page_chars=args.min_page_chars,
+        min_chunk_chars=args.min_chunk_chars,
     )
     stats = ingestor.build()
     print(json.dumps(asdict(stats), ensure_ascii=False, indent=2))
