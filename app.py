@@ -5,14 +5,15 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
+
+load_dotenv(find_dotenv(usecwd=True), override=True)
 
 from agents import MultiAgentExamGenerator
 from ingestion import NTIIngestor
 from rag_engine import HybridRAG
 
 
-load_dotenv()
 
 
 st.set_page_config(page_title="NTI Multi-Agent RAG", page_icon="🛰️", layout="wide")
@@ -62,15 +63,28 @@ def show_index_stats(index_dir: str) -> None:
 
 def generate_questions_ui(index_dir: str, topic: str, difficulty: str, num_questions: int) -> None:
     if st.button("Сгенерировать задания", use_container_width=True):
-        stats_path = Path(index_dir) / 'stats.json'
+        stats_path = Path(index_dir) / "stats.json"
         if not stats_path.exists():
-            st.error('Сначала постройте индекс.')
+            st.error("Сначала постройте индекс.")
             return
+
         with st.spinner("Агенты читают контекст, пишут задание и валидируют его..."):
-            rag = get_rag(index_dir)
-            generator = MultiAgentExamGenerator(rag)
-            items = generator.generate_many(topic=topic, difficulty=difficulty, num_questions=num_questions)
-            st.session_state.generated_items = items
+            try:
+                rag = get_rag(index_dir)
+                generator = MultiAgentExamGenerator(rag)
+                items = generator.generate_many(
+                    topic=topic,
+                    difficulty=difficulty,
+                    num_questions=num_questions,
+                )
+                st.session_state.generated_items = items
+
+                if not items:
+                    st.warning("Не удалось сгенерировать ни одного валидного задания.")
+            except Exception as e:
+                st.session_state.generated_items = []
+                st.error(f"Ошибка генерации: {e}")
+                st.exception(e)
 
 
 def render_generated_items() -> None:

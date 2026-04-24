@@ -11,7 +11,10 @@ from typing import Any, Iterable
 
 import fitz  # PyMuPDF
 import pymupdf4llm
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
+
+load_dotenv(find_dotenv(usecwd=True), override=True)
+
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
@@ -23,7 +26,6 @@ except Exception:  # pragma: no cover
     HuggingFaceEmbeddings = None
 
 
-load_dotenv()
 
 
 DIFFICULTY_MAP = {
